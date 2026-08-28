@@ -1,0 +1,1070 @@
+---
+title: "Dissecting cellular heterogeneity in immune activation:"
+subtitle: "from count matrices to cell-specific responses using scRNA-seq"
+author: "Eira_Fontanals_Muñoz"
+date: "`r Sys.Date()`"
+
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+    toc_depth: 4
+    code_folding: show
+    theme: flatly
+    highlight: tango
+    df_print: paged
+---
+
+```{r include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 9, fig.height = 5, dpi = 100
+)
+set.seed(42)
+```
+
+# 1. Overview
+
+Tissue composition is highly heterogeneous, with coexisting cell types running distinct transcriptional
+programs that dictate their functions and responses to stimuli. While bulk RNA-seq averages these
+signals across populations, thereby obscuring lineage-specific behavior and masking the drivers of a
+phenotype, single-cell RNA sequencing (scRNA-seq) allows us to dissect this heterogeneity at
+unprecedented resolution by profiling thousands of individual cells simultaneously. This project moves
+from raw count matrices to cell-type-specific responses to perturbation.
+
+The goal is to investigate the lineage-resolved response of human peripheral
+blood mononuclear cells (PBMCs) to interferon-β (IFN-β) stimulation.
+
+* **Part A** uses the canonical `pbmc3k` dataset (10x Genomics) to learn the main scRNA-seq data processing steps.
+* **Part B** uses `ifnb` dataset (Kang *et al.* 2018, *Nat. Biotechnol.*)[https://doi.org/10.1038/nbt.4042], which includes PBMCs from patients suffering Systemic Lupus Erythematosus (SLE) disease (named CTRL) and IFN-β-stimulated during 6 hours (named STIM) — learn the data integration step, as well as some of the downstream data analysis steps.
+
+Utilizing the Seurat ecosystem in R, you will learn to:
+* **Quality Control**: Filter cells based on unique gene counts, UMIs and
+mitochondrial content to remove low-quality droplets, dying cells, and doublets.
+* **Normalization, Feature Selection & Dimensionality Reduction**: Normalize data and
+identify Highly Variable Genes (HVGs) to perform Principal Component Analysis (PCA) and
+UMAP visualization.
+* **Batch-effect correction & data integration**: Diagnose condition-driven shifts in unintegrated
+embeddings and run data integration using Harmony to correct for batch-effects while
+preserving biological structure.
+* **Identifying cellular structures**: Group cells within the integrated space and assign lineage
+identities using both canonical markers and data-driven differential expression.
+* **Downstream data analysis**
+  * **Compositional Analysis**: Visualize and quantify shifts in cell-type proportions
+between control and stimulated conditions.
+* **Differential Gene Expression (DGE)**: Compute condition-specific changes across
+cell types to resolve how IFN-β uniquely alters the transcriptome of different lineages.
+* **Functional Enrichment**: Perform Gene Set Enrichment Analysis (GSEA) against
+MSigDB pathways using fgsea to translate gene changes into biological insights.
+* **Gene Signature**: Calculate "module scores" to quantify the overall strength of a
+biological response (e.g., IFN-β activation) at the individual cell level.
+
+
+# 2. Set up
+
+```{r}
+# Run once if not installed:
+# install.packages(c("remotes", "tidyverse", "patchwork"), quiet = TRUE)
+# install.packages(c("Seurat","harmony","msigdbr"),         quiet = TRUE)
+# remotes::install_github("ctlab/fgsea",          quiet = TRUE)
+# remotes::install_github("satijalab/seurat-data", quiet = TRUE)
+# SeuratData::InstallData("pbmc3k")
+# SeuratData::InstallData("ifnb")
+
+library(Seurat)
+library(SeuratData)
+library(harmony)
+library(tidyverse)
+library(patchwork)
+library(msigdbr)
+library(fgsea)
+
+set.seed(42)
+```
+
+---
+
+# Notes on parameter choices
+
+All tunable parameters (QC thresholds, number of HVGs, number of PCs, clustering
+resolutions, cluster-to-celltype maps) are declared at the top of their relevant code
+chunk and justified in the surrounding text. The pipeline is run top-to-bottom: an
+earlier parameter choice (e.g. `n_pcs`, clustering resolution) propagates into every
+downstream figure, so parameter choices are revisited and iterated where the resulting
+clusters didn't look biologically sound.
+
+---
+
+# 3. PART A
+
+```{r}
+pbmc <- LoadData("pbmc3k") %>% UpdateSeuratObject()
+pbmc
+```
+
+## 3.1 Quality Control
+
+Detect low-quality cell barcodes based on unique gene counts, UMIs and mitochondrial content to remove empty droplets, dying cells, doublets) so downstream analysis sees real cells only.
+
+```{r}
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = "^MT-")
+head(as_tibble(pbmc@meta.data), 5)
+```
+
+```{r fig.width=11, fig.height=4.5}
+VlnPlot(pbmc, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+        ncol = 3, pt.size = 0)
+```
+
+```{r}
+# QC thresholds — choose based on the violin plots above
+min_feat <- 200     # removes empty droplets (very few genes detected)
+max_feat <- 2000    # removes likely doublets (abnormally high gene counts)
+min_umi  <- 500     # removes empty/low-quality droplets
+max_umi  <- 8000   # removes doublets / multiplets
+max_mt   <- 5       # removes dying/damaged cells (high mitochondrial leakage)
+```
+
+```{r fig.width=12, fig.height=4.5}
+p1 <- FeatureScatter(pbmc, "nCount_RNA", "percent.mt") +
+      geom_hline(yintercept = max_mt, linetype = "dashed", color = "red") +
+      geom_vline(xintercept = c(min_umi, max_umi), linetype = "dashed", color = "red")
+p2 <- FeatureScatter(pbmc, "nCount_RNA", "nFeature_RNA") +
+      geom_hline(yintercept = c(min_feat, max_feat), linetype = "dashed", color = "red") +
+      geom_vline(xintercept = c(min_umi, max_umi), linetype = "dashed", color = "red")
+p1 | p2
+```
+
+```{r fig.width=7, fig.height=5}
+ggplot(pbmc@meta.data, aes(nFeature_RNA, nCount_RNA, color = percent.mt)) +
+  geom_point(alpha = 0.7, size = 0.6) +
+  geom_vline(xintercept = c(min_feat, max_feat), linetype = "dashed", color = "black") +
+  geom_hline(yintercept = c(min_umi, max_umi),   linetype = "dashed", color = "black") +
+  scale_color_gradient2(low = "grey80", mid = "khaki", high = "firebrick",
+                        midpoint = max_mt) +
+  theme_classic() +
+  labs(title = sprintf("QC scatter",
+                       min_feat, max_feat, min_umi, max_umi, max_mt),
+       x = "nFeature_RNA", y = "nCount_RNA", color = "percent.mt")
+```
+
+```{r}
+n_before <- ncol(pbmc)
+pbmc <- subset(pbmc,
+               subset = nFeature_RNA > min_feat &
+                        nFeature_RNA < max_feat &
+                        nCount_RNA   > min_umi  &
+                        nCount_RNA   < max_umi  &
+                        percent.mt   < max_mt)
+n_after <- ncol(pbmc)
+cat("Removed", n_before - n_after, "cells (", n_before, "→", n_after, ")\n")
+```
+
+**QC metrics.**
+
+- **nFeature_RNA**: the number of unique genes detected per cell (genes with ≥1 UMI). *Very low* values (<200) indicate empty droplets capturing only ambient RNA rather than a real cell. *Very high* values (>2,000–2,500) indicate doublets or multiplets — two or more cells co-encapsulated in one droplet, inflating apparent gene diversity.
+- **nCount_RNA**: the total number of UMI (transcript) counts per cell, reflecting sequencing depth. *Very low* values (<500) again suggest empty droplets or severely damaged/lysed cells. *Very high* values (>8,000) suggest doublets, since two cells contribute twice the transcripts.
+- **percent.mt**: the fraction of UMIs mapping to mitochondrial genes. *Very high* values (>5% in PBMCs) indicate dying or damaged cells whose cytoplasmic mRNA has leaked through a ruptured membrane, leaving mitochondrial transcripts (which are membrane-enclosed) disproportionately represented. PBMCs naturally have low mitochondrial content, making any elevation a strong signal of poor cell quality.
+
+
+
+## 3.2 Data normalization
+
+```{r}
+pbmc <- pbmc %>%
+  NormalizeData()
+```
+
+## 3.3 Dimensionality reduction
+
+Identify Highly Variable Genes (HVGs), scale the data, perform Principal Component Analysis (PCA) and UMAP visualization.
+
+### 3.3.1 Feature selection & Data scaling
+
+```{r}
+# Choose how many highly variable genes to keep
+n_hvg <- 2000 
+
+pbmc <- pbmc %>%
+  FindVariableFeatures(selection.method = "vst", nfeatures = n_hvg) %>%
+  ScaleData()
+
+# Identify the 10 most highly variable genes
+top10 <- head(VariableFeatures(pbmc), 10)
+```
+
+```{r fig.width=12, fig.height=5}
+# plot variable features with and without labels
+plot1 <- VariableFeaturePlot(pbmc)
+plot2 <- LabelPoints(plot = plot1, points = top10, repel = TRUE)
+plot1 + plot2
+```
+
+
+**Why restrict to highly variable genes.**
+
+1. **Noise reduction**: The majority of genes in scRNA-seq data are either lowly expressed or housekeeping genes with near-uniform expression across all cells. Including them in PCA adds noise without discriminatory power, diluting the biological signal that separates cell types. HVGs are the genes that genuinely vary between cells and therefore carry the information needed to identify distinct populations.
+2. **Computational tractability and the curse of dimensionality**: Operating in a 20,000+ gene space is computationally expensive and statistically problematic — in very high dimensions, distance metrics become uninformative. Restricting to ~2,000 HVGs dramatically reduces dimensionality, making PCA, graph construction, and UMAP tractable and more robust while retaining the variance that drives biological structure.
+
+
+
+### 3.3.2 Principal Component Analysis (PCA)
+
+```{r}
+pbmc <- RunPCA(pbmc)
+```
+
+```{r}
+# Examine and visualize PCA results a few different ways
+print(pbmc[["pca"]], dims = 1:5, nfeatures = 5)
+```
+
+```{r fig.width=12, fig.height=5}
+VizDimLoadings(pbmc, dims = 1:2, reduction = "pca")
+```
+
+```{r}
+DimPlot(pbmc, reduction = "pca") + NoLegend()
+```
+
+```{r}
+DimHeatmap(pbmc, dims = 1:6, cells = 500, balanced = TRUE)
+```
+
+Determine the 'dimensionality' of the dataset
+
+```{r fig.width=8, fig.height=4.5}
+ElbowPlot(pbmc)
+```
+
+```{r}
+# Choose how many PCs to use as input to the UMAP
+n_pcs <- 10 
+```
+
+
+**Choosing the number of PCs.** **Choice: 10 PCs** (`n_pcs <- 10`). The elbow plot for pbmc3k shows a sharp drop in variance explained for the first few PCs, with the curve flattening around PC 9–10 — the "elbow" — indicating that subsequent PCs add little additional biological signal. Keeping 10 PCs captures the major axes of variation that separate the main PBMC populations.
+
+- **Too few PCs** (e.g., 3–5): minor but real cell populations (DCs, platelets) may not separate, leading to merged clusters and missed biology, as their defining transcriptional variation is only captured in later PCs.
+- **Too many PCs** (e.g., 30+): noise-dominated PCs get incorporated into the neighbour graph, distorting UMAP layout and creating spurious sub-clusters that reflect technical variation rather than biology.
+
+
+
+### 3.3.3 Visualization: Uniform Manifold Approximation and Projection (UMAP)
+
+```{r fig.width=8, fig.height=6}
+pbmc <- RunUMAP(pbmc, dims = 1:n_pcs, verbose = FALSE)
+DimPlot(pbmc, reduction = "umap") + ggtitle("pbmc3k — UMAP (no clusters yet)")
+```
+
+## 3.4 Identifying cellular structures
+
+Group cells within the integrated space and assign lineage identities using both canonical markers and data-driven differential expression.
+
+Identify cell types: build the SNN graph, partition it into clusters, characterise clusters with markers, then assign biological labels.
+
+### 3.4.1 Find neighbours
+
+Build the shared-nearest-neighbour graph from the PCA embedding.
+
+```{r fig.width=8, fig.height=6}
+pbmc <- pbmc %>%
+  FindNeighbors(dims = 1:n_pcs)
+```
+
+### 3.4.2 Find clusters
+
+```{r fig.width=8, fig.height=6}
+# Choose clustering resolution
+clust_res <- 0.5
+
+pbmc <- pbmc %>%
+  FindClusters(resolution = clust_res)
+```
+
+```{r fig.width=8, fig.height=6}
+DimPlot(pbmc, reduction = "umap", label = TRUE) + NoLegend() +
+  ggtitle("pbmc3k — clusters")
+```
+
+
+### 3.4.3 Find markers
+
+```{r}
+pbmc.markers <- FindAllMarkers(pbmc, only.pos = TRUE)
+
+pbmc.markers %>%
+    group_by(cluster) %>%
+    dplyr::filter(avg_log2FC > 1 & p_val_adj < 0.05)
+```
+
+```{r fig.width=12, fig.height=6}
+pbmc.markers %>%
+    group_by(cluster) %>%
+    dplyr::filter(avg_log2FC > 1 & p_val_adj < 0.05) %>%
+    slice_head(n = 5) %>%
+    ungroup() -> top10
+DoHeatmap(pbmc, features = top10$gene) + NoLegend()
+```
+
+```{r fig.width=12, fig.height=6}
+features <- c("MS4A1", "GNLY", "CD3E","CD8A", "CD4", "CD14", "FCER1A", "FCGR3A", "LYZ", "PPBP", "IL7R", "CCR7", "CD79A", "MS4A7", "CST3")
+DotPlot(pbmc, features = features) + RotatedAxis()
+```
+
+```{r fig.width=12, fig.height=6}
+VlnPlot(pbmc, features = features)
+```
+
+```{r fig.width=12, fig.height=6}
+FeaturePlot(pbmc, features = features)
+```
+
+### 3.4.4 Cell-type annotation
+
+Assign a biological label to every cluster ID and compare the call against the published `seurat_annotations`.
+
+| Lineage | Cell Type | Canonical Markers |
+| :--- | :--- | :--- |
+| **T Lymphocyte** | Naive CD4+ T | CD3D, CD4, IL7R, CCR7 |
+| **T Lymphocyte** | Memory CD4+ | CD3D, CD4, IL7R, S100A4 |
+| **T Lymphocyte** | CD8+ T | CD3D, CD8A |
+| **B Lymphocyte** | B Cell | MS4A1, CD79A |
+| **Innate Lymphoid** | Natural Killer (NK) Cell | GNLY, NKG7 |
+| **Myeloid** | CD14+ Monocyte | CD14, LYZ |
+| **Myeloid** | FCGR3A+ Monocyte | FCGR3A, MS4A7 |
+| **Myeloid** | Dendritic Cell (DC) | FCER1A, CST3 |
+| **Megakaryocyte** | Platelet | PPBP |
+
+```{r}
+# Assign each cluster ID to a cell-type label using the dot plot, violin plot,
+# feature plot and the canonical markers table above. Replace each "X" with
+# your chosen label. Add or remove rows so the names match the cluster IDs
+# that FindClusters produced for *your* chosen resolution.
+pbmc_ids <- c(
+  "0" = "Naive CD4+ T",
+  "1" = "CD14+ Monocyte",
+  "2" = "Memory CD4+",
+  "3" = "B Cell",
+  "4" = "CD8+ T",
+  "5" = "FCGR3A+ Monocyte",
+  "6" = "Natural Killer (NK) Cell",
+  "7" = "Dendritic Cell (DC)",
+  "8" = "Platelet"
+)
+```
+
+
+```{r}
+names(pbmc_ids) <- levels(pbmc)
+pbmc <- RenameIdents(pbmc, pbmc_ids)
+
+DimPlot(pbmc, reduction = "umap", label = TRUE, pt.size = 0.5) + NoLegend() +
+  ggtitle("pbmc3k — Annotated clusters")
+```
+
+Comparison with published annotations:
+
+```{r fig.width=14, fig.height=6}
+p_yours <- DimPlot(pbmc, reduction = "umap",
+                   label = TRUE, repel = TRUE) + NoLegend() +
+           ggtitle("pbmc3k — Annotated clusters")
+p_paper <- DimPlot(pbmc, reduction = "umap",
+                   group.by = "seurat_annotations",
+                   label = TRUE, repel = TRUE) + NoLegend() +
+           ggtitle("pbmc3k — Publication annotated clusters")
+p_yours | p_paper
+```
+
+
+```{r}
+rm(pbmc)
+```
+
+---
+
+# 4. PART B
+
+This analysis utilizes a single-cell dataset of PBMCs from Systemic Lupus Erythematosus (SLE) patients, comparing unstimulated control cells (CTRL) against those stimulated with IFN-$\beta$ (STIM) for six hours.
+
+By integrating these distinct conditions, we aim to characterize the "interferon signature" (Note: Type-I interferons drive antiviral defence) across various immune populations to determine how lineage-specific responses drive antiviral defense and autoimmune dysregulation.
+
+```{r}
+ifnb <- LoadData("ifnb") %>% UpdateSeuratObject()
+ifnb
+```
+
+## 4.1 Quality Control
+
+Note: the public `ifnb` object has already been pre-filtered, so no thresholds are applied below.
+
+```{r}
+ifnb[["percent.mt"]] <- PercentageFeatureSet(ifnb, pattern = "^MT-")
+head(as_tibble(ifnb@meta.data), 5)
+```
+
+```{r}
+table(ifnb$stim)
+```
+
+```{r fig.width=11, fig.height=4}
+VlnPlot(ifnb, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"),
+        group.by = "stim", ncol = 3, pt.size = 0)
+```
+
+```{r fig.width=7, fig.height=5}
+ggplot(ifnb@meta.data, aes(nFeature_RNA, nCount_RNA, color = percent.mt)) +
+  geom_point(alpha = 0.5, size = 0.4) +
+  scale_color_gradient2(low = "grey80", mid = "khaki", high = "firebrick",
+                        midpoint = 5) +
+  theme_classic() +
+  ggtitle("ifnb QC scatter — already filtered, no thresholds applied")
+```
+
+## 4.2 Data normalization
+
+```{r}
+ifnb <- ifnb %>%
+  NormalizeData()
+```
+
+## 4.3 Dimensionality reduction
+
+### 4.3.1 Feature selection & Data scaling
+
+```{r}
+# Choose how many highly variable genes to keep
+n_hvg <- 2000
+
+ifnb <- ifnb %>%
+  FindVariableFeatures(selection.method = "vst", nfeatures = n_hvg) %>%
+  ScaleData()
+
+# Identify the 10 most highly variable genes
+top10 <- head(VariableFeatures(ifnb), 10)
+```
+
+```{r fig.width=12, fig.height=5}
+# plot variable features with and without labels
+plot1 <- VariableFeaturePlot(ifnb)
+plot2 <- LabelPoints(plot = plot1, points = top10, repel = TRUE)
+plot1 + plot2
+```
+
+### 4.3.2 Principal Component Analysis (PCA)
+
+```{r}
+ifnb <- RunPCA(ifnb)
+```
+
+```{r}
+# Examine and visualize PCA results a few different ways
+print(ifnb[["pca"]], dims = 1:5, nfeatures = 5)
+```
+
+```{r}
+DimPlot(ifnb, reduction = "pca") + NoLegend()
+```
+
+Determine the 'dimensionality' of the dataset
+
+```{r fig.width=8, fig.height=4.5}
+ElbowPlot(ifnb)
+```
+
+```{r}
+# Choose how many PCs to use as input to the UMAP
+n_pcs <- 20
+```
+
+### 4.3.3 Visualization: Uniform Manifold Approximation and Projection (UMAP)
+
+Embed cells in 2D from the PCA reduction (no batch correction yet) — to visualise the *unintegrated* layout.
+
+```{r}
+ifnb <- RunUMAP(ifnb, dims = 1:n_pcs, reduction = "pca",
+                reduction.name = "umap.unintegrated", verbose = FALSE)
+```
+
+```{r fig.width=8, fig.height=5}
+DimPlot(ifnb, reduction = "umap.unintegrated", group.by = "stim") +
+  ggtitle("Unintegrated UMAP — coloured by condition")
+```
+
+**Unintegrated UMAP.** In the unintegrated UMAP, cells segregate **primarily by condition** (CTRL vs STIM) rather than by cell type. CTRL and STIM cells form largely distinct clouds, with equivalent cell populations from each condition occupying separate regions of the embedding rather than overlapping.
+
+This is a serious problem because the condition-driven batch effect dominates the embedding. If clusters were computed on this unintegrated space, each cluster would reflect a condition-specific transcriptional state (e.g., "CTRL monocytes" and "STIM monocytes" as two separate clusters) rather than a shared cell-type identity. This would make it impossible to directly compare the same cell type between conditions — which is the entire goal of the experiment — and would confound any downstream differential expression or compositional analysis.
+
+
+
+## 4.4 Batch-effect removal & Data integration
+
+Remove the batch-effect associated to the condition of study. For this, use Harmony package, and create a new `ifnb_integrated` object.
+
+### 4.4.1 Harmony integration
+
+```{r}
+ifnb_integrated <- RunHarmony(ifnb,
+                              group.by.vars    = "stim",
+                              reduction        = "pca",
+                              reduction.save   = "harmony",
+                              plot_convergence = FALSE,
+                              max_iter         = 10,
+                              early_stop       = TRUE)
+```
+
+### 4.4.2 Visualization: Uniform Manifold Approximation and Projection (UMAP)
+
+Embed cells in 2D from the Harmony reduction (after batch-effect correction) — to visualise the *integrated* layout.
+
+```{r}
+ifnb_integrated <- RunUMAP(ifnb_integrated,
+                           reduction = "harmony",
+                           dims = 1:n_pcs, # using same as before
+                           reduction.name = "umap.harmony",
+                           verbose = FALSE)
+```
+
+Comparison before/after data integration
+
+```{r fig.width=12, fig.height=5}
+p_unint <- DimPlot(ifnb,            reduction = "umap.unintegrated", group.by = "stim") +
+           ggtitle("Unintegrated — coloured by condition")
+p_int   <- DimPlot(ifnb_integrated, reduction = "umap.harmony",     group.by = "stim") +
+           ggtitle("Harmony integrated — coloured by condition")
+p_unint | p_int
+```
+
+
+**Evidence integration succeeded.** After Harmony integration, CTRL and STIM cells from equivalent cell types **intermingle within shared clusters** instead of segregating by condition. In the Harmony UMAP coloured by condition, most clusters show a mixture of both colours (CTRL and STIM dots co-localised), which is the direct visual evidence that the condition-driven shift has been removed while biological cell-type structure is preserved. The one partial exception is the monocyte population, which shows less complete mixing — this is expected and biologically meaningful rather than a failure of integration: IFN-β induces such a large transcriptional reprogramming in monocytes (~2,387 DE genes) that a genuine biological difference between CTRL and STIM monocytes remains, and good integration should not erase real biology.
+
+
+
+## 4.5 Identifying cellular structures
+
+Group cells within the integrated space and assign lineage identities using both canonical markers and data-driven differential expression.
+
+### 4.5.1 Find neighbours
+
+Build the shared-nearest-neighbour graph from the integrated Harmony embedding.
+
+```{r fig.width=8, fig.height=6}
+ifnb_integrated <- FindNeighbors(ifnb_integrated,
+                                 reduction = "harmony",
+                                 dims      = 1:n_pcs)
+```
+
+### 4.5.2 Find clusters
+
+Partition the KNN graph into communities at two resolutions and pick the resolution that matches the biological granularity required.
+
+```{r}
+# Two resolutions to compare
+res_low  <- 0.25
+res_high <- 0.5
+```
+
+```{r fig.width=12, fig.height=5}
+ifnb_integrated <- ifnb_integrated %>%
+  FindClusters(resolution = res_low,  cluster.name = "res_low",  verbose = FALSE) %>%
+  FindClusters(resolution = res_high, cluster.name = "res_high", verbose = FALSE)
+
+(DimPlot(ifnb_integrated, reduction = "umap.harmony", group.by = "res_low",
+         label = TRUE) + NoLegend() + ggtitle(paste0("res = ", res_low))) |
+(DimPlot(ifnb_integrated, reduction = "umap.harmony", group.by = "res_high",
+         label = TRUE) + NoLegend() + ggtitle(paste0("res = ", res_high)))
+```
+Note: To select best resolution, you might need to iterate some steps below, and come back!
+
+```{r}
+# Pick whichever resolution best balances under- and over-clustering
+ifnb_integrated$harmony_clusters <- ifnb_integrated[["res_high"]][[1]]
+Idents(ifnb_integrated) <- "harmony_clusters"
+```
+
+**Choosing the clustering resolution.** First of all, there is no single correct resolution choice, both are valid and the best choice depends on the biological question being asked. A lower resolution (0.25) is preferable when the goal is to characterise broad lineage-level responses, whereas a higher resolution (0.5) is better suited when the aim is to resolve functionally distinct sub-populations and study lineage-specific effects in detail. Since the goal here is to dissect the IFN-β response at high cellular resolution, resolution 0.5 was chosen.
+
+**Choice: resolution 0.5** (`res_high`). This resolution yields 15 clusters and provides sufficient granularity to distinguish biologically meaningful sub-populations within the PBMC compartment: it separates CD14+ monocytes from FCGR3A+ monocytes, and resolves naive from memory/effector T-cell compartments, as well as rare populations (DCs, platelets) that collapse at lower resolution.
+
+Compared to resolution 0.25, moving to 0.5 splits several broad clusters. The monocyte split into CD14+ and FCGR3A+ subtypes is biologically meaningful — these are distinct functional populations with well-characterised marker genes (CD14/LYZ vs FCGR3A/MS4A7). The appearance of two clusters both annotated as "Naive CD4+ T" (clusters 0 and 3) likely reflects a condition-driven transcriptional shift within the same cell type rather than a true biological sub-type, which is an expected consequence of residual IFN-β stimulation effects even after integration.
+
+
+### 4.5.3 Find markers
+
+```{r}
+features <- c("MS4A1", "GNLY", "CD3E","CD8A", "CD4", "CD14", "FCER1A", "FCGR3A", "LYZ", "PPBP", "IL7R", "CCR7", "MS4A7", "CD79A", "CST3")
+DotPlot(ifnb_integrated, features = features) + RotatedAxis()
+```
+
+```{r fig.width=12, fig.height=5}
+VlnPlot(ifnb_integrated, features = features)
+```
+
+```{r fig.width=12, fig.height=6}
+FeaturePlot(ifnb_integrated, reduction = "umap.harmony", features = features)
+```
+
+
+### 4.5.4 Cell-type annotation
+
+
+Assign a biological label to every cluster ID and compare the call against the published `seurat_annotations`.
+
+| Lineage | Cell Type | Canonical Markers |
+| :--- | :--- | :--- |
+| **T Lymphocyte** | Naive CD4+ T | CD3D, CD4, IL7R, CCR7 |
+| **T Lymphocyte** | Memory CD4+ | CD3D, CD4, IL7R, S100A4 |
+| **T Lymphocyte** | CD8+ T | CD3D, CD8A |
+| **B Lymphocyte** | B Cell | MS4A1, CD79A |
+| **Innate Lymphoid** | Natural Killer (NK) Cell | GNLY, NKG7 |
+| **Myeloid** | CD14+ Monocyte | CD14, LYZ |
+| **Myeloid** | FCGR3A+ Monocyte | FCGR3A, MS4A7 |
+| **Myeloid** | Dendritic Cell (DC) | FCER1A, CST3 |
+| **Megakaryocyte** | Platelet | PPBP |
+
+
+```{r}
+# Assign each cluster ID to a cell-type label using the canonical marker dot
+# plot + top markers + Kang et al. Replace each "X" with your chosen label.
+# Add or remove rows so the names match the cluster IDs that FindClusters
+# produced for *your* chosen resolution.
+ifnb_ids <- c(
+  "0"  = "Naive CD4+ T",
+  "1"  = "CD14+ Monocyte",
+  "2"  = "CD14+ Monocyte",
+  "3"  = "Memory CD4+",
+  "4"  = "FCGR3A+ Monocyte",
+  "5"  = "B Cell",
+  "6"  = "CD8+ T",
+  "7"  = "Unknown",
+  "8"  = "Natural Killer (NK) Cell",
+  "9"  = "Dendritic Cell (DC)",
+  "10" = "B Cell",
+  "11" = "Platelet",
+  "12" = "Dendritic Cell (DC)",
+  "13" = "Platelet",
+  "14" = "Unknown"
+)
+```
+
+
+```{r}
+names(ifnb_ids) <- levels(ifnb_integrated$harmony_clusters)
+# Defensive: keep only IDs that are actually present
+present <- levels(ifnb_integrated$harmony_clusters)
+ifnb_ids <- ifnb_ids[names(ifnb_ids) %in% present]
+ifnb_integrated$celltype <- unname(ifnb_ids[as.character(ifnb_integrated$harmony_clusters)])
+Idents(ifnb_integrated) <- "celltype"
+
+DimPlot(ifnb_integrated, group.by = "celltype", reduction = "umap.harmony", label = TRUE, pt.size = 0.5) + NoLegend() +
+  ggtitle("IFNB dataset — Annotated clusters")
+```
+
+```{r}
+features <- c("MS4A1", "GNLY", "CD3E","CD8A", "CD4", "CD14", "FCER1A", "FCGR3A", "LYZ", "PPBP")
+DotPlot(ifnb_integrated, features = features) + RotatedAxis()
+```
+
+Comparison with published annotations:
+
+```{r fig.width=14, fig.height=6}
+p_yours <- DimPlot(ifnb_integrated, reduction = "umap.harmony",
+                   group.by = "celltype",
+                   label = TRUE, repel = TRUE) + NoLegend() +
+           ggtitle("IFNB dataset — Annotated clusters")
+p_paper <- DimPlot(ifnb_integrated, reduction = "umap.harmony",
+                   group.by = "seurat_annotations",
+                   label = TRUE, repel = TRUE) + NoLegend() +
+           ggtitle("IFNB dataset —  Kang et al. 2018 annotation")
+p_yours | p_paper
+```
+
+```{r fig.width=9, fig.height=7}
+conf_tbl  <- table(yours = ifnb_integrated$celltype,
+                   paper = ifnb_integrated$seurat_annotations)
+conf_long <- as.data.frame(conf_tbl) %>%
+  group_by(paper) %>%
+  mutate(prop = Freq / sum(Freq))
+
+ggplot(conf_long, aes(paper, yours, fill = prop)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.0f%%\n(%d)", prop * 100, Freq)),
+            size = 2.5, lineheight = 0.9) +
+  scale_fill_gradient(low = "white", high = "firebrick") +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "Kang et al. annotation", y = "Your annotation",
+       fill = "% of column",
+       title = "Annotation overlap (column-normalised)")
+```
+
+**Two annotated clusters, checked against the literature.**
+
+**Cluster 1 — CD14+ Monocyte (clusters 1 & 2)**
+
+(a) The defining markers are **CD14** and **LYZ** (lysozyme), both strongly and specifically expressed in these clusters in the DotPlot and VlnPlot. CD14 is the co-receptor for lipopolysaccharide and the canonical surface marker of classical monocytes (Ziegler-Heitbrock et al., 2010, *Blood*). LYZ is a bactericidal enzyme produced abundantly by monocytes and macrophages. Together they unambiguously identify classical CD14+ monocytes.
+(b) The published `seurat_annotations` labels these clusters as "CD14 Mono", in full agreement.
+(c) No disagreement — both annotations converge.
+
+**Cluster 2 — Dendritic Cell (DC) (clusters 9 & 12)**
+
+(a) These small clusters are driven by **FCER1A** (the high-affinity IgE receptor alpha chain) and **CST3** (cystatin C), the canonical markers of plasmacytoid and myeloid dendritic cells respectively. FCER1A expression on DCs was established by Schiering et al. and is well summarised in the Human Cell Atlas PBMC reference (Villani et al., 2017, *Science*). The absence of CD14 and LYZ rules out monocytes.
+(b) The published `seurat_annotations` labels these as "DC", in agreement with this call.
+(c) No disagreement.
+
+
+
+## 4.6 Downstream data analysis
+
+### 4.6.1 Compositional analysis
+
+Visualize and quantify shifts in cell-type proportions between control and stimulated conditions.
+
+```{r fig.width=12, fig.height=5}
+# >>> STUDENT TASK <<<
+# Build a tibble called `data_plot` with one row per (stim, celltype) and the
+# columns:
+#     n        — number of cells in that (stim, celltype) bin
+#     percent  — % of cells of that celltype *within* that condition
+#                (so the percent values for a given `stim` sum to 100)
+#
+# Hints:
+#   - start from `ifnb_integrated@meta.data`
+
+data_plot <- ifnb_integrated@meta.data %>%
+  as_tibble() %>%
+  group_by(stim, celltype) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(stim) %>%
+  mutate(percent = n / sum(n) * 100) %>%
+  ungroup()
+
+# 2. Plot: Counts of Clusters by Condition
+plot_counts <- ggplot(data_plot, aes(x = stim, y = n, fill = celltype)) +
+  geom_bar(stat = "identity") +
+  theme_minimal() +
+  labs(title = "Cell Counts per Cluster by Condition",
+       y = "Number of Cells",
+       fill = "Cell Type")
+
+# 3. Plot: Percentages of Clusters by Condition (Compositional)
+plot_percent <- ggplot(data_plot, aes(x = stim, y = percent, fill = celltype)) +
+  geom_bar(stat = "identity", position = "stack") +
+  theme_minimal() +
+  labs(title = "Cluster Composition (%) by Condition",
+       y = "Percentage (%)",
+       fill = "Cell Type")
+
+# Display plots
+plot_counts + plot_percent
+```
+
+
+**Cell-type composition, CTRL vs STIM.** (a) Looking at the **percentage** bar chart (which corrects for the slight difference in total cell numbers between CTRL and STIM): the proportions are broadly similar between conditions. Any apparent shifts are modest — the cell-type composition of PBMCs does not change dramatically at 6 hours post-stimulation.
+
+(b) This matches the expected biology well. IFN-β acts primarily as a **transcriptional reprogrammer**, not a proliferative or survival factor. At 6 hours it upregulates hundreds of interferon-stimulated genes (ISGs) across immune lineages, but it does not induce rapid cell proliferation, apoptosis, or massive recruitment of new populations. We therefore expect minimal compositional change at this early time point — the biology is happening at the gene expression level within existing cell populations, not at the population frequency level.
+
+(c) **No, statistical significance cannot be claimed from these proportions alone.** This dataset represents a single biological sample per condition (one CTRL pool and one STIM pool; n = 1 per condition). Any observed shift could reflect donor-specific variation, sampling noise, or technical differences rather than a true condition effect. To formally test compositional changes, biological replicates (≥3 independent donors per condition) are required, together with a statistical framework such as **scCODA** (Büttner et al., 2021), **propeller** (Phipson et al., 2022), or Dirichlet regression.
+
+
+
+### 4.6.2 Differential Gene Expression (DGE)
+
+Compute condition-specific changes across cell types to resolve how IFN-β uniquely alters the transcriptome of different lineages.
+
+Note: Compute STIM-vs-CTRL; quantify how much the response differs between an innate and an adaptive cell type.
+```{r}
+ifnb_integrated$celltype.stim <- paste(ifnb_integrated$celltype,
+                                       ifnb_integrated$stim, sep = "_")
+Idents(ifnb_integrated) <- "celltype.stim"
+table(ifnb_integrated$celltype.stim)
+```
+
+
+```{r}
+# Pick one innate and one adaptive cell type whose label you assigned above
+celltype_innate   <- "CD14+ Monocyte"
+celltype_adaptive <- "Naive CD4+ T"
+
+de_innate <- FindMarkers(ifnb_integrated,
+                         ident.1 = paste0(celltype_innate,   "_STIM"),
+                         ident.2 = paste0(celltype_innate,   "_CTRL"),
+                         verbose = FALSE) %>%
+  tibble::rownames_to_column("gene")
+
+de_adaptive <- FindMarkers(ifnb_integrated,
+                           ident.1 = paste0(celltype_adaptive, "_STIM"),
+                           ident.2 = paste0(celltype_adaptive, "_CTRL"),
+                           verbose = FALSE) %>%
+  tibble::rownames_to_column("gene")
+```
+
+
+```{r}
+report_de <- function(df, label) {
+  sig <- df %>% dplyr::filter(p_val_adj < 0.05 & abs(avg_log2FC) > 0.5)
+  cat(sprintf("%-15s  significant: %4d   (up: %4d  /  down: %4d)\n",
+              label, nrow(sig),
+              sum(sig$avg_log2FC > 0),
+              sum(sig$avg_log2FC < 0)))
+  invisible(sig)
+}
+sig_innate   <- report_de(de_innate,   celltype_innate)
+sig_adaptive <- report_de(de_adaptive, celltype_adaptive)
+
+# Monocyte shows more change in expression, that is why the populations did not integrate well.
+```
+
+
+```{r}
+top_induced <- function(df, n = 15) {
+  df %>% dplyr::filter(p_val_adj < 0.05, avg_log2FC > 0) %>%
+    slice_max(avg_log2FC, n = n)
+}
+cat("--- Top 15 induced (innate):", celltype_innate, "---\n")
+print(top_induced(de_innate))
+cat("\n--- Top 15 induced (adaptive):", celltype_adaptive, "---\n")
+print(top_induced(de_adaptive))
+```
+
+```{r}
+de_summary <- tibble::tibble(
+  celltype  = c(celltype_innate, celltype_adaptive),
+  up        = c(sum(sig_innate$avg_log2FC   > 0),
+                sum(sig_adaptive$avg_log2FC > 0)),
+  down      = c(sum(sig_innate$avg_log2FC   < 0),
+                sum(sig_adaptive$avg_log2FC < 0))
+)
+
+de_summary %>%
+  pivot_longer(c(up, down), names_to = "direction", values_to = "n") %>%
+  ggplot(aes(celltype, n, fill = direction)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(up = "firebrick", down = "steelblue")) +
+  theme_classic() +
+  labs(y = "# significant DE genes",
+       title = "Innate vs adaptive IFN-β response (|log2FC| > 0.5, padj < 0.05)")
+```
+
+**Why DE is run within each cell type.**
+
+1. **Avoids cell-type confounding**: Running STIM vs CTRL across the entire dataset mixes cells from all lineages. Because different cell types have vastly different baseline transcriptomes, genes would appear differentially expressed simply because CTRL and STIM have slightly different proportions of each cell type, not because of a genuine IFN-β response within a lineage. Stratifying by cell type removes this compositional confound and isolates truly condition-driven, lineage-specific changes.
+
+2. **Resolves lineage-specific biology**: Different cell types respond to IFN-β with different magnitudes, kinetics, and gene programs. A whole-dataset comparison would average these heterogeneous responses together, masking lineage-specific effects. Running DE within each cell type allows the key question of the experiment to be answered: *how does IFN-β uniquely alter the transcriptome of monocytes vs T cells?* — revealing the different architectures of the innate and adaptive responses.
+
+
+**Innate vs. adaptive: number of DE genes.** 
+
+
+> From the output: **CD14+ Monocyte (innate)** has 838 significantly upregulated genes and 1,549 downregulated (2,387 total); **Naive CD4+ T (adaptive)** has 314 upregulated and 173 downregulated (487 total). The innate lineage shows approximately **5× more DE genes** than the adaptive lineage.
+>
+> This implies that the IFN-β response is architecturally **innate-dominant** at 6 hours. Monocytes, as professional innate sentinels, express high levels of IFN receptors (IFNAR1/2) and are wired to respond rapidly and broadly to type-I interferons, both activating antiviral effector programs and suppressing metabolic/proliferative genes (reflected in the large number of downregulated genes). Naive CD4+ T cells mount a more focused, predominantly ISG-additive response — consistent with their role as slower, antigen-specific cells that receive innate signals rather than acting as primary IFN sensors.
+
+Visualize the results for both comparisons, side by side.
+
+```{r fig.width=12, fig.height=5}
+make_volcano <- function(df, title) {
+  df <- df %>%
+    mutate(direction = case_when(
+      p_val_adj < 0.05 & avg_log2FC >  0.5 ~ "Up",
+      p_val_adj < 0.05 & avg_log2FC < -0.5 ~ "Down",
+      TRUE                                 ~ "ns"
+    ))
+  ggplot(df, aes(avg_log2FC, -log10(p_val_adj + 1e-300), color = direction)) +
+    geom_point(alpha = 0.6, size = 0.8) +
+    geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed") +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed") +
+    scale_color_manual(values = c(Up = "firebrick", Down = "steelblue", ns = "grey70")) +
+    theme_classic() +
+    labs(title = title, x = "avg_log2FC", y = "-log10(p_val_adj)")
+}
+make_volcano(de_innate,   paste0("Volcano — ", celltype_innate)) |
+make_volcano(de_adaptive, paste0("Volcano — ", celltype_adaptive))
+```
+
+**Innate vs. adaptive: symmetry of the response.** **CD14+ Monocyte (innate)**: The response is **asymmetric and dominated by downregulation** — 1,549 significantly downregulated vs 838 upregulated genes. The volcano has a dense cloud of significant points on the negative log2FC side, reflecting broad transcriptional suppression of metabolic, proliferative, and pro-inflammatory programs (OXPHOS, MYC targets) alongside induction of antiviral ISGs.
+
+**Naive CD4+ T (adaptive)**: The response is **asymmetric and dominated by induction** — 314 upregulated vs 173 downregulated. The volcano is sparser and more skewed toward the positive side, reflecting a focused induction of ISGs without large-scale gene repression.
+
+The two responses are **not comparable in scale or direction of asymmetry**. This tells us that IFN-β triggers qualitatively different rewiring in the two compartments: monocytes undergo a sweeping transcriptional switch that actively suppresses metabolic and proliferative programs while arming antiviral effectors — a hallmark of innate immune activation. T cells layer ISG induction onto an otherwise largely unchanged transcriptional state — consistent with their role as slower, signal-receiving cells in the innate-to-adaptive immune axis.
+
+
+
+**Why GSEA is a useful complement to a DE gene list.** A DE gene list names individual differentially expressed genes, but interpreting thousands of genes one-by-one is impractical and misses the coordinated biology. GSEA adds two key things the list alone cannot provide:
+
+1. **Pathway-level interpretation**: GSEA tests whether a curated, functionally defined set of genes (e.g., all known IFN-stimulated genes, or all OXPHOS complex subunits) is collectively enriched at the top or bottom of the ranked gene list. This translates raw gene changes into biologically interpretable conclusions — e.g., "monocytes activate the type-I IFN response and suppress oxidative phosphorylation" — which is far more hypothesis-generating and communicable than a list of 2,387 gene names.
+
+2. **Statistical power for subtle but coordinated signals**: Individual genes with small but consistent fold-changes may not pass per-gene significance thresholds after multiple-testing correction. However, if 70 out of 90 genes in a pathway all shift slightly in the same direction, GSEA detects this as a significant enrichment. GSEA is therefore more powerful for biological programs where the effect is distributed across many genes rather than concentrated in a few high-FC hits.
+
+
+
+### 4.6.3 Functional enrichment (GSEA)
+
+Perform Gene Set Enrichment Analysis (GSEA) against MSigDB pathways using fgsea to translate gene changes into biological insights.
+
+Note: Run pre-ranked GSEA on the innate and adaptive DE result, but inspect three Hallmark pathways: type-I IFN, type-II IFN, and oxidative phosphorylation, only in the innate.
+
+```{r}
+# Step 1 — Hallmark gene sets (msigdbr v26 API: arg is `collection`, not `category`)
+hallmark_df   <- msigdbr(species = "Homo sapiens", collection = "H")
+hallmark_sets <- split(hallmark_df$gene_symbol, hallmark_df$gs_name)
+
+# >>> STUDENT TASK <<<
+# Implement build_ranks(): turn a DE table into a *named, sorted* numeric
+# vector that fgsea can rank.
+#
+# Inputs:  de  — a data.frame with at least columns `gene`, `avg_log2FC`,
+#               `p_val` (the output of FindMarkers + rownames_to_column).
+# Output:  a numeric vector with names = gene symbols, sorted DESCENDING.
+#
+# Hints:
+#   - A common pre-ranked metric is  sign(avg_log2FC) * -log10(p_val + 1e-300)
+#     This combines effect-size DIRECTION with statistical CONFIDENCE.
+#   - Don't forget: assign names via `names(metric) <- de$gene`, then
+#     `sort(..., decreasing = TRUE)`.
+
+build_ranks <- function(de) {
+  metric <- sign(de$avg_log2FC) * -log10(de$p_val + 1e-300)
+  names(metric) <- de$gene
+  sort(metric, decreasing = TRUE)
+}
+ranks_innate   <- build_ranks(de_innate)
+ranks_adaptive <- build_ranks(de_adaptive)
+
+# Step 3 — fgsea on innate
+fgsea_innate <- fgsea(pathways = hallmark_sets, stats = ranks_innate,
+                      minSize = 10, maxSize = 500) %>%
+  as_tibble() %>% arrange(padj)
+
+cat("--- Top 10 enriched Hallmarks in innate ---\n")
+fgsea_innate %>% dplyr::filter(padj < 0.05) %>%
+  dplyr::select(pathway, NES, padj, size) %>% head(10) %>% print()
+
+fgsea_adaptive <- fgsea(pathways = hallmark_sets, stats = ranks_adaptive,
+                        minSize = 10, maxSize = 500) %>%
+  as_tibble() %>% arrange(padj)
+
+cat("--- Top 10 enriched Hallmarks in adaptive ---\n")
+fgsea_adaptive %>% dplyr::filter(padj < 0.05) %>%
+  dplyr::select(pathway, NES, padj, size) %>% head(10) %>% print()
+```
+
+```{r fig.width=9, fig.height=12}
+pathways_to_plot <- c("HALLMARK_INTERFERON_ALPHA_RESPONSE",
+                      "HALLMARK_INTERFERON_GAMMA_RESPONSE",
+                      "HALLMARK_OXIDATIVE_PHOSPHORYLATION")
+
+plots <- lapply(pathways_to_plot, function(pw) {
+  row <- fgsea_innate %>% dplyr::filter(pathway == pw)
+  plotEnrichment(hallmark_sets[[pw]], ranks_innate) +
+    ggtitle(sprintf("%s\nNES = %.2f   padj = %.2g", pw, row$NES, row$padj))
+})
+wrap_plots(plots, ncol = 1)
+
+```
+
+Visualize three classical ISGs across cell types:
+
+```{r fig.width=11, fig.height=9}
+VlnPlot(ifnb_integrated, features = c("ISG15", "IFIT3", "CXCL10"),
+        group.by = "celltype", split.by = "stim",
+        pt.size = 0, ncol = 1) &
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+**GSEA results: innate vs. adaptive.** (a) The top-ranked significant Hallmark pathway in CD14+ Monocytes is **HALLMARK_INTERFERON_GAMMA_RESPONSE** (NES = 2.06, padj = 1.03×10⁻²²), followed by HALLMARK_INTERFERON_ALPHA_RESPONSE (NES = 1.97). Notably, HALLMARK_OXIDATIVE_PHOSPHORYLATION is **negatively enriched** (NES = −1.71, padj = 0.004), as are MYC_TARGETS_V1 and APICAL_JUNCTION — indicating broad metabolic and proliferative suppression alongside antiviral gene induction.
+
+(b) In Naive CD4+ T cells, the top enriched pathways are also HALLMARK_INTERFERON_GAMMA_RESPONSE (NES = 1.71) and HALLMARK_INTERFERON_ALPHA_RESPONSE (NES = 1.69), but additionally HALLMARK_INFLAMMATORY_RESPONSE is enriched, and critically **there is no significant negative enrichment of OXPHOS or MYC targets** in the adaptive lineage.
+
+The IFN-β response is therefore **lineage-specific, not lineage-uniform**: both lineages share the core ISG induction signature (IFN-α and IFN-γ Hallmarks are top hits in both), but monocytes uniquely undergo metabolic suppression (OXPHOS, MYC targets downregulated) that is absent in T cells. This reflects fundamentally different functional rewiring: monocytes switch their metabolic program to support antiviral activity, while T cells layer ISG induction onto an otherwise similar baseline state.
+
+
+### 4.6.4 Gene signature scoring
+
+Calculate "module scores" to quantify the overall strength of a biological response (e.g., IFN-β activation) at the individual cell level.
+
+Note: Build a per-cell signature score from the union of `HALLMARK_INTERFERON_ALPHA_RESPONSE` and `HALLMARK_INTERFERON_GAMMA_RESPONSE` gene sets, and visualise its lineage-specific magnitude in CTRL vs STIM.
+
+```{r}
+# >>> STUDENT TASK <<<
+# Build a per-cell IFN signature score in two steps.
+#
+# Step 1 — define `ifn_genes`: the set of gene symbols that defines the IFN
+#          signature. Take the UNION of the two Hallmark sets
+#          HALLMARK_INTERFERON_ALPHA_RESPONSE and
+#          HALLMARK_INTERFERON_GAMMA_RESPONSE
+#
+# Step 2 — pass that gene list to AddModuleScore() (already provided below).
+#
+
+ifn_genes <- union(
+  hallmark_sets[["HALLMARK_INTERFERON_ALPHA_RESPONSE"]],
+  hallmark_sets[["HALLMARK_INTERFERON_GAMMA_RESPONSE"]]
+)
+
+cat("IFN signature: ", length(ifn_genes), "genes (after intersection with data).\n")
+
+ifnb_integrated <- AddModuleScore(ifnb_integrated,
+                                  features = list(IFN_AB = ifn_genes),
+                                  name = "IFN_AB_score", seed = 42)
+```
+
+```{r fig.width=12, fig.height=6}
+FeaturePlot(ifnb_integrated, features = "IFN_AB_score1",
+            split.by = "stim", reduction = "umap.harmony",
+            cols = c("grey80", "firebrick"))
+
+# stimulated has higher expression, monocytes have larger effect.
+```
+
+
+```{r fig.width=12, fig.height=6}
+VlnPlot(ifnb_integrated, features = "IFN_AB_score1",
+        group.by = "celltype", split.by = "stim", pt.size = 0) &
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+**IFN module score across lineages.** (a) **CD14+ Monocytes** show the strongest induction of IFN_AB_score1 in STIM vs CTRL, as visible in both the FeaturePlot (highest score intensity in the monocyte cluster in STIM) and the VlnPlot (largest STIM-CTRL gap). This is consistent with their role as the primary innate responders to type-I interferon.
+
+(b) Yes, the module score recapitulates the lineage hierarchy seen in DE and GSEA: monocytes > NK/CD8+ T > B cells > naive CD4+ T in terms of IFN response magnitude. This validates the scoring approach — the same biological gradient observed in DE gene counts and GSEA NES values is captured in this single composite per-cell metric.
+
+(c) A gene-set module score has three key advantages over a single ISG:
+- **Robustness to dropout**: scRNA-seq is prone to stochastic zero-inflation (dropout), meaning a given gene may be detected in only a fraction of cells even when the pathway is active. Averaging across many co-regulated pathway genes smooths this noise, giving a more stable, reliable per-cell estimate of pathway activity.
+- **Pathway completeness**: A single gene reflects only one node; the module score reflects the collective activation state of the entire program, which is biologically more meaningful and less susceptible to gene-specific regulation (e.g., ISG15 can be induced by pathways other than IFN).
+- **Cross-lineage comparability**: Composite scores normalise for differences in dynamic range and baseline expression across cell types, making it valid to compare pathway activity between, say, monocytes and T cells using a single numeric value per cell.
+
+
+
+---
+
+# 5. Project follow-up & next steps
+
+**Two tools for downstream follow-up.**
+
+1. **RNA velocity / trajectory analysis — scVelo or Monocle3**: These tools infer the directionality of cellular state transitions by modelling spliced vs unspliced RNA ratios (scVelo) or pseudotime ordering (Monocle3). In this IFN-β dataset, they could reveal whether stimulated monocytes are transitioning toward a more activated, exhausted, or regulatory state over time, or whether IFN-β-exposed T cells are priming toward a memory-like program. This adds a temporal dimension to the static snapshot provided by scRNA-seq, which is impossible to obtain from cluster-level DE alone.
+
+2. **Cell–cell communication analysis — CellChat or NicheNet**: After annotating cell types, these tools infer ligand–receptor interactions between populations based on their gene expression profiles. In this context, they could identify which cell types are signalling to which — for example, IFN-β-stimulated monocytes releasing cytokines (e.g., IL-1β, CXCL10) that act on T cells or NK cells — revealing the intercellular crosstalk that coordinates the immune response to IFN-β, information that cannot be obtained from cell-intrinsic DE or GSEA analysis alone.
+
+
+**Beyond this analysis: what a full study would add.**
+
+1. **Biological replication and pseudobulk DE**: This analysis treats each cell as an independent observation (Wilcoxon test in `FindMarkers`), which massively inflates the effective sample size and produces anticonservative p-values. In a real study, multiple independent donors per condition (≥3) are required, and DE should be run using **pseudobulk methods** — aggregating counts per donor per cell type, then applying DESeq2 or edgeR — to correctly model donor-level biological variation.
+
+2. **Doublet detection**: Before QC filtering, a dedicated doublet-detection tool such as **DoubletFinder** or **Scrublet** should be applied. The nFeature/nCount upper thresholds alone are imperfect, particularly for heterotypic doublets (two different cell types in one droplet) that fall within normal per-cell metric ranges but strongly confound clustering and annotation.
+
+3. **Ambient RNA correction**: Tools like **SoupX** or **CellBender** should be run on the raw count matrices to remove contaminating ambient RNA captured in droplets, which can inflate expression of highly expressed genes and introduce false-positive markers that mislead cell-type annotation.
+
+4. **Integration benchmarking**: Rather than applying Harmony without evaluation, multiple integration methods (Seurat CCA, scVI, BBKNN) should be compared using quantitative metrics such as kBET, LISI, or the scIB benchmark to select the method that best removes batch effects while preserving biological structure.
+
+5. **Automated and reference-based annotation**: "Unknown" clusters and ambiguous annotations should be resolved using automated tools such as **SingleR** or **CellTypist** against reference atlases (e.g., the Human Cell Atlas PBMC reference), providing an objective, reproducible annotation that supplements manual marker inspection.
+
+
+---
+
+# Session info
+
+```{r}
+sessionInfo()
+```

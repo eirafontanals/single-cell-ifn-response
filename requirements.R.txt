@@ -1,0 +1,11 @@
+# R packages required to run notebook/scRNAseq_seurat_analysis.Rmd
+#
+# Install with:
+install.packages(c("remotes", "tidyverse", "patchwork"))
+install.packages(c("Seurat", "harmony", "msigdbr"))
+remotes::install_github("ctlab/fgsea")
+remotes::install_github("satijalab/seurat-data")
+
+# Datasets (installed via SeuratData, fetched automatically -- no manual download needed)
+# SeuratData::InstallData("pbmc3k")
+# SeuratData::InstallData("ifnb")

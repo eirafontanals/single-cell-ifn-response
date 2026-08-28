@@ -1,0 +1,14 @@
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# Rendered output (regenerate with rmarkdown::render)
+*.html
+
+# OS
+.DS_Store
+
+# Editor/agent-specific
+.claude/
